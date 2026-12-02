@@ -120,11 +120,11 @@ def _patch_otel_cross_context_detach():
 
 
 def is_transient_session_error(exc: BaseException) -> bool:
-    """Returns True for transient Vertex AI session control-plane errors (e.g. UNVERIFIED_ORG_POLICY, 429, 5xx)."""
+    """Returns True for transient Vertex AI session control-plane errors (e.g. UNVERIFIED_ORG_POLICY, 429, 499, 5xx)."""
     if isinstance(exc, (TimeoutError, ConnectionError)):
         return True
     code = getattr(exc, "code", None)
-    if code in {408, 429, 500, 502, 503, 504}:
+    if code in {408, 429, 499, 500, 502, 503, 504}:
         return True
     msg = str(exc).upper()
     transient_markers = (
@@ -133,14 +133,132 @@ def is_transient_session_error(exc: BaseException) -> bool:
         "RESOURCE_EXHAUSTED",
         "UNAVAILABLE",
         "DEADLINE_EXCEEDED",
+        "CANCELLED",
         "INTERNAL",
         "429",
+        "499",
         "500",
         "502",
         "503",
         "504",
     )
     return any(marker in msg for marker in transient_markers)
+
+
+def _patch_vertex_ai_session_service(
+    max_attempts: int = 3,
+    base_delay: float = 0.6,
+) -> None:
+    """Hardens VertexAiSessionService against transient control-plane 503/429/5xx errors.
+
+    google-adk's Runner invokes `session_service.append_event` and `get_session`
+    inside a background worker thread (`_asyncio_thread_main`). When Vertex AI
+    Sessions briefly returns 503 UNAVAILABLE beyond the SDK's short retry window,
+    an uncaught ServerError aborts the turn and emits a `severity=ERROR` traceback
+    to Reasoning Engine stderr.
+
+    This patch adds bounded exponential-backoff retries to `append_event`,
+    `get_session`, `list_sessions`, and `delete_session`. For `append_event`,
+    `BaseSessionService.append_event` already updates the in-memory `session`
+    before the remote RPC; if all retries still fail transiently, we log a
+    warning and return `event` so the active turn completes without crashing.
+    """
+    try:
+        import asyncio
+
+        from google.adk.sessions.vertex_ai_session_service import (
+            VertexAiSessionService,
+        )
+
+        orig_append = getattr(VertexAiSessionService, "append_event", None)
+        if orig_append and not getattr(orig_append, "_resilient_session_patch", False):
+
+            async def _resilient_append_event(self, session, event):
+                events_list = getattr(session, "events", None)
+                initial_len = len(events_list) if isinstance(events_list, list) else None
+                last_exc: Exception | None = None
+                for attempt in range(max_attempts):
+                    if (
+                        attempt > 0
+                        and isinstance(events_list, list)
+                        and initial_len is not None
+                        and len(events_list) > initial_len
+                        and events_list[-1] is event
+                    ):
+                        events_list.pop()
+                    try:
+                        return await orig_append(self, session=session, event=event)
+                    except Exception as exc:
+                        last_exc = exc
+                        if not is_transient_session_error(exc):
+                            raise
+                        if attempt + 1 < max_attempts:
+                            delay = base_delay * (2**attempt)
+                            logger.warning(
+                                "Transient VertexAiSessionService.append_event error on attempt %d/%d for session %s (%s: %s); retrying in %.1fs",
+                                attempt + 1,
+                                max_attempts,
+                                getattr(session, "id", "unknown"),
+                                type(exc).__name__,
+                                exc,
+                                delay,
+                            )
+                            await asyncio.sleep(delay)
+                            continue
+                        break
+
+                logger.warning(
+                    "VertexAiSessionService.append_event failed transiently after %d attempts for session %s (%s: %s); continuing with in-memory session state for current turn",
+                    max_attempts,
+                    getattr(session, "id", "unknown"),
+                    type(last_exc).__name__ if last_exc else "UnknownError",
+                    last_exc,
+                )
+                return event
+
+            _resilient_append_event._resilient_session_patch = True
+            VertexAiSessionService.append_event = _resilient_append_event
+
+        for method_name in ("get_session", "list_sessions", "delete_session"):
+            orig_method = getattr(VertexAiSessionService, method_name, None)
+            if orig_method and not getattr(
+                orig_method, "_resilient_session_patch", False
+            ):
+
+                def _make_wrapper(fn, name):
+                    async def _wrapped(self, *args, **kwargs):
+                        for attempt in range(max_attempts):
+                            try:
+                                return await fn(self, *args, **kwargs)
+                            except Exception as exc:
+                                if (
+                                    attempt + 1 < max_attempts
+                                    and is_transient_session_error(exc)
+                                ):
+                                    delay = base_delay * (2**attempt)
+                                    logger.warning(
+                                        "Transient VertexAiSessionService.%s error on attempt %d/%d (%s: %s); retrying in %.1fs",
+                                        name,
+                                        attempt + 1,
+                                        max_attempts,
+                                        type(exc).__name__,
+                                        exc,
+                                        delay,
+                                    )
+                                    await asyncio.sleep(delay)
+                                    continue
+                                raise
+
+                    _wrapped._resilient_session_patch = True
+                    return _wrapped
+
+                setattr(
+                    VertexAiSessionService,
+                    method_name,
+                    _make_wrapper(orig_method, method_name),
+                )
+    except Exception:
+        pass
 
 
 def _run_coro_in_worker_thread(coro_fn, timeout: float = 30.0):
@@ -356,6 +474,7 @@ def setup_authenticated_transport():
     """Hooks into Requests and HTTPX to inject OIDC tokens for service-to-service auth."""
     _patch_adk_app_name_validation()
     _patch_otel_cross_context_detach()
+    _patch_vertex_ai_session_service()
     from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
     from opentelemetry.instrumentation.requests import RequestsInstrumentor
 

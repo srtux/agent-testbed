@@ -812,6 +812,121 @@ def test_resilient_adk_session_retries_org_policy_and_falls_back_in_memory():
     assert primary_runs == []
 
 
+def test_patch_vertex_ai_session_service_retries_and_degrades_503(monkeypatch, caplog):
+    """Verifies VertexAiSessionService.append_event/get_session retry 503s and degrade append_event cleanly."""
+    import asyncio
+    import logging
+    from types import SimpleNamespace
+
+    from google.adk.events import Event
+    from google.adk.sessions.vertex_ai_session_service import VertexAiSessionService
+    from google.genai import types
+    from google.genai.errors import ClientError, ServerError
+
+    from testbed_utils.telemetry import (
+        _patch_vertex_ai_session_service,
+        is_transient_session_error,
+    )
+
+    err_503 = ServerError(
+        503,
+        {
+            "error": {
+                "code": 503,
+                "message": "The service is currently unavailable.",
+                "status": "UNAVAILABLE",
+            }
+        },
+        None,
+    )
+    err_499 = ClientError(
+        499,
+        {"error": {"code": 499, "message": "Operation cancelled.", "status": "CANCELLED"}},
+        None,
+    )
+    err_403 = ClientError(
+        403,
+        {"error": {"code": 403, "message": "Permission denied.", "status": "PERMISSION_DENIED"}},
+        None,
+    )
+    assert is_transient_session_error(err_503) is True
+    assert is_transient_session_error(err_499) is True
+    assert is_transient_session_error(err_403) is False
+
+    # Case 1: append_event fails once with 503, succeeds on attempt 2 without duplicating session.events
+    append_calls = {"n": 0}
+
+    async def _flaky_append(self, *, session, event):
+        session.events.append(event)
+        append_calls["n"] += 1
+        if append_calls["n"] == 1:
+            raise err_503
+        return event
+
+    get_calls = {"n": 0}
+
+    async def _flaky_get(self, *, app_name, user_id, session_id, config=None):
+        get_calls["n"] += 1
+        if get_calls["n"] == 1:
+            raise err_503
+        return SimpleNamespace(id=session_id, user_id=user_id, app_name=app_name, events=[])
+
+    monkeypatch.setattr(VertexAiSessionService, "append_event", _flaky_append)
+    monkeypatch.setattr(VertexAiSessionService, "get_session", _flaky_get)
+    _patch_vertex_ai_session_service(max_attempts=3, base_delay=0.005)
+
+    svc = object.__new__(VertexAiSessionService)
+    sess = SimpleNamespace(id="sess-503-recover", events=[])
+    ev = Event(
+        author="PlanningAgent",
+        content=types.Content(role="model", parts=[types.Part.from_text(text="hello")]),
+    )
+    res = asyncio.run(svc.append_event(session=sess, event=ev))
+    assert res is ev
+    assert append_calls["n"] == 2
+    assert len(sess.events) == 1
+
+    got = asyncio.run(
+        svc.get_session(app_name="6756093232892870656", user_id="user_1", session_id="sess-503-recover")
+    )
+    assert got.id == "sess-503-recover"
+    assert get_calls["n"] == 2
+
+    # Case 2: persistent 503 on append_event degrades gracefully with WARNING (no ERROR, no raise)
+    always_503_calls = {"n": 0}
+
+    async def _always_503_append(self, *, session, event):
+        session.events.append(event)
+        always_503_calls["n"] += 1
+        raise err_503
+
+    monkeypatch.setattr(VertexAiSessionService, "append_event", _always_503_append)
+    _patch_vertex_ai_session_service(max_attempts=3, base_delay=0.005)
+
+    sess_degraded = SimpleNamespace(id="sess-503-degraded", events=[])
+    with caplog.at_level(logging.WARNING, logger="testbed_utils.telemetry"):
+        res_degraded = asyncio.run(svc.append_event(session=sess_degraded, event=ev))
+    assert res_degraded is ev
+    assert always_503_calls["n"] == 3
+    assert len(sess_degraded.events) == 1
+    assert not any(rec.levelno >= logging.ERROR for rec in caplog.records)
+
+    # Case 3: non-transient 403 raises immediately without retrying or swallowing
+    perm_calls = {"n": 0}
+
+    async def _perm_denied_append(self, *, session, event):
+        perm_calls["n"] += 1
+        raise err_403
+
+    monkeypatch.setattr(VertexAiSessionService, "append_event", _perm_denied_append)
+    _patch_vertex_ai_session_service(max_attempts=3, base_delay=0.005)
+
+    with pytest.raises(ClientError):
+        asyncio.run(svc.append_event(session=SimpleNamespace(id="sess-403", events=[]), event=ev))
+    assert perm_calls["n"] == 1
+
+
+
 
 
 
