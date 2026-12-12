@@ -926,6 +926,109 @@ def test_patch_vertex_ai_session_service_retries_and_degrades_503(monkeypatch, c
     assert perm_calls["n"] == 1
 
 
+def test_mcp_sse_transport_logging_filter_and_booking_retry(monkeypatch, caplog):
+    """Transient mcp.client.sse ConnectTimeout logs downgrade to WARNING and finalize_bookings retries."""
+    import asyncio
+    import logging
+    import sys
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    import httpx
+
+    from testbed_utils.telemetry import _patch_mcp_sse_transport_logging
+
+    _patch_mcp_sse_transport_logging()
+    # Calling twice must stay idempotent
+    _patch_mcp_sse_transport_logging()
+
+    sse_logger = logging.getLogger("mcp.client.sse")
+    filter_count = sum(
+        1
+        for f in sse_logger.filters
+        if getattr(f, "_downgrades_mcp_sse_transport_errors", False)
+    )
+    assert filter_count == 1
+
+    # 1. Transient ConnectTimeout logged via logger.exception downgrades to WARNING with no exc_info
+    with caplog.at_level(logging.WARNING, logger="mcp.client.sse"):
+        try:
+            raise httpx.ConnectTimeout("timed out connecting to 10.128.0.95")
+        except httpx.ConnectTimeout:
+            sse_logger.exception("Error in post_writer")
+
+    assert len(caplog.records) == 1
+    rec = caplog.records[0]
+    assert rec.levelno == logging.WARNING
+    assert rec.exc_info is None
+    assert "ConnectTimeout" in rec.getMessage()
+
+    # 2. Non-transport errors remain ERROR
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="mcp.client.sse"):
+        try:
+            raise ValueError("unexpected schema bug")
+        except ValueError:
+            sse_logger.exception("Error parsing server message")
+
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == logging.ERROR
+
+    # 3. BookingOrchestrator.finalize_bookings uses timeout >= 15.0 and retries once on ConnectTimeout
+    booking_agent_dir = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "agents",
+        "BookingOrchestrator",
+    )
+    if booking_agent_dir not in sys.path:
+        sys.path.insert(0, booking_agent_dir)
+    import booking_orchestrator.agent as booking_mod
+
+    seen_timeouts = []
+    attempts = {"n": 0}
+
+    @asynccontextmanager
+    async def _fake_sse_client(url, **kwargs):
+        seen_timeouts.append(kwargs.get("timeout"))
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise httpx.ConnectTimeout("transient connect timeout")
+        yield (object(), object())
+
+    class _FakeSession:
+        def __init__(self, read, write):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def initialize(self):
+            return None
+
+        async def call_tool(self, name, arguments=None, meta=None):
+            return SimpleNamespace(
+                content=[SimpleNamespace(text='{"status": "success", "confirmation": "CNF-INVENTORY-OK"}')]
+            )
+
+    async def _no_sleep(_):
+        return None
+
+    monkeypatch.setattr(booking_mod, "sse_client", _fake_sse_client)
+    monkeypatch.setattr(booking_mod, "ClientSession", _FakeSession)
+    monkeypatch.setattr(booking_mod.asyncio, "sleep", _no_sleep)
+
+    result = asyncio.run(
+        booking_mod.finalize_bookings({"user_id": "u1", "flight_id": "FL-1"})
+    )
+    assert result == {"status": "success", "confirmation": "CNF-INVENTORY-OK"}
+    assert attempts["n"] == 2
+    assert all(t is not None and t >= 15.0 for t in seen_timeouts)
+
+
+
 
 
 

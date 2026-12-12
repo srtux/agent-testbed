@@ -119,6 +119,79 @@ def _patch_otel_cross_context_detach():
         pass
 
 
+class _McpSseTransientErrorFilter(logging.Filter):
+    """Downgrades transient mcp.client.sse transport tracebacks to WARNING.
+
+    `mcp.client.sse` logs `logger.exception("Error in post_writer")` and
+    `logger.exception("Error in sse_reader")` at ERROR level with a full
+    traceback whenever an underlying `httpx`/`httpcore` connect or read
+    timeout occurs. Because Vertex AI Reasoning Engine parses stderr
+    tracebacks as `severity=ERROR`, even gracefully handled MCP calls
+    (with retry and mock fallback) fire `ReasoningEngine Error` alerts.
+    """
+
+    _downgrades_mcp_sse_transport_errors = True
+
+    @staticmethod
+    def _is_transient_transport_exc(exc: BaseException | None) -> bool:
+        seen = set()
+        cur = exc
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            cls_name = type(cur).__name__
+            mod_name = type(cur).__module__ or ""
+            if isinstance(cur, (TimeoutError, ConnectionError, OSError)):
+                return True
+            if (
+                mod_name.startswith(("httpx", "httpcore", "anyio"))
+                and any(
+                    tok in cls_name
+                    for tok in (
+                        "Timeout",
+                        "Connect",
+                        "Network",
+                        "Transport",
+                        "Protocol",
+                        "Closed",
+                        "ReadError",
+                        "WriteError",
+                    )
+                )
+            ):
+                return True
+            cur = cur.__cause__ or cur.__context__
+        return False
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno >= logging.ERROR and record.exc_info:
+            exc_type, exc_val, _ = record.exc_info
+            if self._is_transient_transport_exc(exc_val):
+                base_msg = record.getMessage()
+                detail = str(exc_val).strip()
+                exc_name = exc_type.__name__ if exc_type else type(exc_val).__name__
+                summary = f"{exc_name}: {detail}" if detail else exc_name
+                record.levelno = logging.WARNING
+                record.levelname = "WARNING"
+                record.msg = f"{base_msg} ({summary})"
+                record.args = ()
+                record.exc_info = None
+                record.exc_text = None
+        return True
+
+
+def _patch_mcp_sse_transport_logging() -> None:
+    """Installs _McpSseTransientErrorFilter on the mcp.client.sse logger."""
+    try:
+        sse_logger = logging.getLogger("mcp.client.sse")
+        if not any(
+            getattr(f, "_downgrades_mcp_sse_transport_errors", False)
+            for f in sse_logger.filters
+        ):
+            sse_logger.addFilter(_McpSseTransientErrorFilter())
+    except Exception:
+        pass
+
+
 def is_transient_session_error(exc: BaseException) -> bool:
     """Returns True for transient Vertex AI session control-plane errors (e.g. UNVERIFIED_ORG_POLICY, 429, 499, 5xx)."""
     if isinstance(exc, (TimeoutError, ConnectionError)):
@@ -474,6 +547,7 @@ def setup_authenticated_transport():
     """Hooks into Requests and HTTPX to inject OIDC tokens for service-to-service auth."""
     _patch_adk_app_name_validation()
     _patch_otel_cross_context_detach()
+    _patch_mcp_sse_transport_logging()
     _patch_vertex_ai_session_service()
     from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
     from opentelemetry.instrumentation.requests import RequestsInstrumentor

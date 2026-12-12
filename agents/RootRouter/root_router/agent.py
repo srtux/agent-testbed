@@ -56,7 +56,9 @@ async def fetch_profile(member_id: str) -> dict:
 
     # Standard MCP client call using sse_client
     try:
-        async with sse_client(mcp_url, headers=headers) as (read, write):
+        async with sse_client(
+            mcp_url, headers=headers, timeout=15.0, sse_read_timeout=30.0
+        ) as (read, write):
             async with ClientSession(read, write) as session:
                 await session.initialize()
                 meta = {}
@@ -72,8 +74,8 @@ async def fetch_profile(member_id: str) -> dict:
 
                         return json.loads(data)
                     return data
-    except Exception:
-        logger.exception("FastMCP fetch_profile failed, using mock fallback")
+    except Exception as e:
+        logger.warning("FastMCP fetch_profile failed, using mock fallback: %s", e)
         return {
             "user_id": member_id,
             "home_airport": "SFO",

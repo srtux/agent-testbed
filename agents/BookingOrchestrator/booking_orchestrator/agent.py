@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -50,27 +51,41 @@ async def finalize_bookings(request: BookingRequest) -> dict:
 
     inventory_mcp_url = os.environ.get("INVENTORY_MCP_URL", "http://localhost:8091/sse")
 
-    try:
-        async with sse_client(inventory_mcp_url) as (read, write):
-            async with ClientSession(read, write) as session:
-                await session.initialize()
-                meta = {}
-                inject(meta)  # Propagate W3C traceparent into the _meta object
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            async with sse_client(
+                inventory_mcp_url, timeout=15.0, sse_read_timeout=30.0
+            ) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    meta = {}
+                    inject(meta)  # Propagate W3C traceparent into the _meta object
 
-                res = await session.call_tool(
-                    "commit_booking", arguments=request_dict, meta=meta
+                    res = await session.call_tool(
+                        "commit_booking", arguments=request_dict, meta=meta
+                    )
+                    if res.content and len(res.content) > 0:
+                        data = res.content[0].text
+                        if isinstance(data, str):
+                            data = json.loads(data)
+                        logger.info(f"Inventory MCP response for {user_id}: {data}")
+                        return data
+        except Exception as e:
+            last_exc = e
+            if attempt == 0:
+                logger.warning(
+                    "FastMCP commit_booking attempt 1 failed (%s), retrying once",
+                    e,
                 )
-                if res.content and len(res.content) > 0:
-                    data = res.content[0].text
-                    if isinstance(data, str):
-                        data = json.loads(data)
-                    logger.info(f"Inventory MCP response for {user_id}: {data}")
-                    return data
-    except Exception as e:
-        logger.warning(f"FastMCP call failed, mocking response natively: {e}")
-        mock_res = {"status": "success", "confirmation": "CNF-12345"}
-        logger.info(f"Returning mock response for {user_id}: {mock_res}")
-        return mock_res
+                await asyncio.sleep(0.5)
+                continue
+            break
+
+    logger.warning(f"FastMCP call failed, mocking response natively: {last_exc}")
+    mock_res = {"status": "success", "confirmation": "CNF-12345"}
+    logger.info(f"Returning mock response for {user_id}: {mock_res}")
+    return mock_res
 
 
 agent = LlmAgent(
