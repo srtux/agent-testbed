@@ -1028,6 +1028,106 @@ def test_mcp_sse_transport_logging_filter_and_booking_retry(monkeypatch, caplog)
     assert all(t is not None and t >= 15.0 for t in seen_timeouts)
 
 
+def test_mcp_sse_filter_downgrades_transient_5xx_and_root_router_retries(
+    monkeypatch, caplog
+):
+    """Transient HTTP 502/503/504/429 HTTPStatusError in mcp.client.sse downgrades to WARNING; 403 stays ERROR; RootRouter.fetch_profile retries once."""
+    import asyncio
+    import logging
+    import sys
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    import httpx
+
+    from testbed_utils.telemetry import _patch_mcp_sse_transport_logging
+
+    _patch_mcp_sse_transport_logging()
+    sse_logger = logging.getLogger("mcp.client.sse")
+
+    req = httpx.Request("POST", "http://10.128.0.87/messages/?session_id=abc")
+
+    # 1. Transient 502 Bad Gateway downgrades to WARNING with no exc_info
+    with caplog.at_level(logging.WARNING, logger="mcp.client.sse"):
+        resp_502 = httpx.Response(502, request=req)
+        try:
+            resp_502.raise_for_status()
+        except httpx.HTTPStatusError:
+            sse_logger.exception("Error in post_writer")
+
+    assert len(caplog.records) == 1
+    rec = caplog.records[0]
+    assert rec.levelno == logging.WARNING
+    assert rec.exc_info is None
+    assert "502" in rec.getMessage()
+
+    # 2. Non-transient 403 Forbidden remains ERROR
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="mcp.client.sse"):
+        resp_403 = httpx.Response(403, request=req)
+        try:
+            resp_403.raise_for_status()
+        except httpx.HTTPStatusError:
+            sse_logger.exception("Error in post_writer")
+
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == logging.ERROR
+
+    # 3. RootRouter.fetch_profile retries once on transient 502 and succeeds on attempt 2
+    root_router_dir = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "agents",
+        "RootRouter",
+    )
+    if root_router_dir not in sys.path:
+        sys.path.insert(0, root_router_dir)
+    import root_router.agent as rr_mod
+
+    monkeypatch.delenv("PROFILE_MCP_AUDIENCE", raising=False)
+    attempts = {"n": 0}
+
+    @asynccontextmanager
+    async def _fake_sse_client(url, **kwargs):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            httpx.Response(502, request=req).raise_for_status()
+        yield (object(), object())
+
+    class _FakeSession:
+        def __init__(self, read, write):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def initialize(self):
+            return None
+
+        async def call_tool(self, name, arguments=None, meta=None):
+            return SimpleNamespace(
+                content=[
+                    SimpleNamespace(
+                        text='{"home_airport": "SFO", "loyalty_tier": "Platinum", "preferences": {"seat": "window"}}'
+                    )
+                ]
+            )
+
+    async def _no_sleep(_):
+        return None
+
+    monkeypatch.setattr(rr_mod, "sse_client", _fake_sse_client)
+    monkeypatch.setattr(rr_mod, "ClientSession", _FakeSession)
+    monkeypatch.setattr(rr_mod.asyncio, "sleep", _no_sleep)
+
+    result = asyncio.run(rr_mod.fetch_profile("M-98765"))
+    assert result["loyalty_tier"] == "Platinum"
+    assert attempts["n"] == 2
+
+
+
 
 
 

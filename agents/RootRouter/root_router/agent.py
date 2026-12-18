@@ -1,3 +1,5 @@
+import asyncio
+import json
 import logging
 import os
 
@@ -54,34 +56,46 @@ async def fetch_profile(member_id: str) -> dict:
         except Exception as e:
             logger.warning(f"Failed to fetch OIDC token for {audience}: {e}")
 
-    # Standard MCP client call using sse_client
-    try:
-        async with sse_client(
-            mcp_url, headers=headers, timeout=15.0, sse_read_timeout=30.0
-        ) as (read, write):
-            async with ClientSession(read, write) as session:
-                await session.initialize()
-                meta = {}
-                inject(meta)
+    # Standard MCP client call using sse_client with 1 transient retry
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            async with sse_client(
+                mcp_url, headers=headers, timeout=15.0, sse_read_timeout=30.0
+            ) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    meta = {}
+                    inject(meta)
 
-                res = await session.call_tool(
-                    "get_user_preferences", arguments={"user_id": member_id}, meta=meta
+                    res = await session.call_tool(
+                        "get_user_preferences",
+                        arguments={"user_id": member_id},
+                        meta=meta,
+                    )
+                    if res.content and len(res.content) > 0:
+                        data = res.content[0].text
+                        if isinstance(data, str):
+                            return json.loads(data)
+                        return data
+        except Exception as e:
+            last_exc = e
+            if attempt == 0:
+                logger.warning(
+                    "FastMCP fetch_profile attempt 1 failed (%s), retrying once",
+                    e,
                 )
-                if res.content and len(res.content) > 0:
-                    data = res.content[0].text
-                    if isinstance(data, str):
-                        import json
+                await asyncio.sleep(0.5)
+                continue
+            break
 
-                        return json.loads(data)
-                    return data
-    except Exception as e:
-        logger.warning("FastMCP fetch_profile failed, using mock fallback: %s", e)
-        return {
-            "user_id": member_id,
-            "home_airport": "SFO",
-            "loyalty_tier": "Gold",
-            "preferences": {"seat": "aisle"},
-        }
+    logger.warning("FastMCP fetch_profile failed, using mock fallback: %s", last_exc)
+    return {
+        "user_id": member_id,
+        "home_airport": "SFO",
+        "loyalty_tier": "Gold",
+        "preferences": {"seat": "aisle"},
+    }
 
 
 # --- Intent Classifier (Sub-Agent) ---

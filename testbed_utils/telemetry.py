@@ -131,9 +131,10 @@ class _McpSseTransientErrorFilter(logging.Filter):
     """
 
     _downgrades_mcp_sse_transport_errors = True
+    _TRANSIENT_HTTP_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 
-    @staticmethod
-    def _is_transient_transport_exc(exc: BaseException | None) -> bool:
+    @classmethod
+    def _is_transient_transport_exc(cls, exc: BaseException | None) -> bool:
         seen = set()
         cur = exc
         while cur is not None and id(cur) not in seen:
@@ -142,6 +143,11 @@ class _McpSseTransientErrorFilter(logging.Filter):
             mod_name = type(cur).__module__ or ""
             if isinstance(cur, (TimeoutError, ConnectionError, OSError)):
                 return True
+            if mod_name.startswith("httpx") and cls_name == "HTTPStatusError":
+                resp = getattr(cur, "response", None)
+                status_code = getattr(resp, "status_code", None)
+                if status_code in cls._TRANSIENT_HTTP_STATUS_CODES:
+                    return True
             if (
                 mod_name.startswith(("httpx", "httpcore", "anyio"))
                 and any(
